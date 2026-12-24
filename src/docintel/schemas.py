@@ -7,14 +7,33 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-DocType = Literal["invoice", "purchase_order", "receipt"]
-DocTypeRequest = Literal["auto", "invoice", "purchase_order", "receipt"]
+DocType = Literal["invoice", "purchase_order", "receipt", "ad_report"]
+DocTypeRequest = Literal["auto", "invoice", "purchase_order", "receipt", "ad_report"]
 JobStatus = Literal["APPROVED", "NEEDS_REVIEW", "REVIEWED"]
+DiscrepancyCode = Literal[
+    "ARITHMETIC_MISMATCH",
+    "TAX_MISMATCH",
+    "DUPLICATE_INVOICE_ID",
+    "MISSING_REQUIRED_FIELD",
+    "DATE_ORDER_MISMATCH",
+    "INVALID_NPWP",
+    "NEGATIVE_AMOUNT",
+]
 
 
 def utc_now_iso() -> str:
     """Return an ISO-8601 UTC timestamp."""
     return datetime.now(UTC).replace(microsecond=0).isoformat()
+
+
+class DiscrepancyFlag(BaseModel):
+    """Structured reconciliation or compliance discrepancy flag."""
+
+    code: DiscrepancyCode
+    field: str
+    message: str
+    expected: float | str | None = None
+    actual: float | str | None = None
 
 
 class FieldConfidence(BaseModel):
@@ -53,8 +72,13 @@ class InvoiceData(BaseModel):
     currency: str = "IDR"
     line_items: list[LineItem] = Field(default_factory=list)
     subtotal: float | None = None
+    discount: float | None = None
+    tax_rate: float | None = None
     tax_amount: float | None = None
+    withholding_tax_rate: float | None = None
+    withholding_tax_amount: float | None = None
     total_amount: float | None = None
+    net_payable: float | None = None
 
 
 class PurchaseOrderData(BaseModel):
@@ -87,7 +111,31 @@ class ReceiptData(BaseModel):
     total_amount: float | None = None
 
 
-DocumentData = InvoiceData | PurchaseOrderData | ReceiptData
+class AdReportData(BaseModel):
+    """Structured schema for vendor / ad-billing performance & spend statements."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    report_number: str | None = None
+    billing_period: str | None = None
+    issue_date: str | None = None
+    due_date: str | None = None
+    vendor_name: str | None = None
+    vendor_npwp: str | None = None
+    client_name: str | None = None
+    account_id: str | None = None
+    currency: str = "IDR"
+    line_items: list[LineItem] = Field(default_factory=list)
+    subtotal: float | None = None
+    discount: float | None = None
+    tax_rate: float | None = None
+    tax_amount: float | None = None
+    withholding_tax_rate: float | None = None
+    withholding_tax_amount: float | None = None
+    total_amount: float | None = None
+
+
+DocumentData = InvoiceData | PurchaseOrderData | ReceiptData | AdReportData
 
 
 def schema_for_doc_type(doc_type: DocType) -> type[DocumentData]:
@@ -96,6 +144,31 @@ def schema_for_doc_type(doc_type: DocType) -> type[DocumentData]:
         "invoice": InvoiceData,
         "purchase_order": PurchaseOrderData,
         "receipt": ReceiptData,
+        "ad_report": AdReportData,
+    }
+    return mapping[doc_type]
+
+
+def get_document_number(data: DocumentData) -> str | None:
+    """Return the primary document identifier across all supported schemas."""
+    if isinstance(data, InvoiceData):
+        return data.invoice_number
+    if isinstance(data, PurchaseOrderData):
+        return data.po_number
+    if isinstance(data, ReceiptData):
+        return data.receipt_number
+    if isinstance(data, AdReportData):
+        return data.report_number
+    return None
+
+
+def get_document_number_field(doc_type: DocType) -> str:
+    """Return the field name holding the primary document identifier."""
+    mapping: dict[DocType, str] = {
+        "invoice": "invoice_number",
+        "purchase_order": "po_number",
+        "receipt": "receipt_number",
+        "ad_report": "report_number",
     }
     return mapping[doc_type]
 
@@ -111,7 +184,8 @@ class ExtractionResult(BaseModel):
     overall_confidence: float = Field(ge=0.0, le=1.0)
     reconciliation_passed: bool
     reconciliation_notes: list[str] = Field(default_factory=list)
-    data: InvoiceData | PurchaseOrderData | ReceiptData
+    discrepancy_flags: list[DiscrepancyFlag] = Field(default_factory=list)
+    data: InvoiceData | PurchaseOrderData | ReceiptData | AdReportData
     field_confidences: list[FieldConfidence] = Field(default_factory=list)
     latency_ms: float = Field(ge=0.0)
     created_at: str = Field(default_factory=utc_now_iso)
@@ -140,6 +214,8 @@ class BatchExtractResponse(BaseModel):
     total: int
     approved: int
     needs_review: int
+    duplicate_ids: list[str] = Field(default_factory=list)
+    discrepancy_summary: dict[str, int] = Field(default_factory=dict)
     results: list[ExtractionResult]
 
 

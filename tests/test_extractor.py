@@ -12,7 +12,7 @@ import pytest
 from docintel.config import Settings
 from docintel.extractor import DocumentExtractor, classify_document, parse_date, parse_money
 from docintel.ingestion import ingest_file, ingest_text
-from docintel.schemas import InvoiceData, PurchaseOrderData, ReceiptData
+from docintel.schemas import AdReportData, InvoiceData, PurchaseOrderData, ReceiptData
 
 SAMPLES_DIR = Path(__file__).resolve().parents[1] / "data" / "samples"
 
@@ -236,3 +236,97 @@ def test_openai_adapter_payload_and_json_parsing(monkeypatch: pytest.MonkeyPatch
     assert out.provider == "openai"
     assert isinstance(out.data, ReceiptData)
     assert out.data.receipt_number == "RCPT-OAI-1"
+
+
+def test_extract_ad_report_from_markdown_and_csv(test_settings: Settings) -> None:
+    md_text = (
+        "AD BILLING REPORT\n"
+        "Report No: ADR-2026-0412\n"
+        "Billing Period: 2026-04-01 to 2026-04-30\n"
+        "Issue Date: 02 Mei 2026\n"
+        "Due Date: 16 Mei 2026\n"
+        "Vendor: PT Meta Ads Indonesia\n"
+        "NPWP: 01.234.567.8-012.000\n"
+        "Client: PT Retail Nusantara\n"
+        "Account ID: ACT-998877\n"
+        "| Campaign | Units | Rate | Spend |\n"
+        "| --- | --- | --- | --- |\n"
+        "| Ramadan Awareness | 10 | Rp 500.000 | Rp 5.000.000 |\n"
+        "| Retargeting Conversion | 5 | Rp 1.000.000 | Rp 5.000.000 |\n"
+        "Subtotal: Rp 10.000.000\n"
+        "PPN 12%: Rp 1.200.000\n"
+        "PPh 23 (2%): Rp 200.000\n"
+        "Grand Total: Rp 11.200.000\n"
+    )
+    doc = ingest_text(md_text, filename="meta_ads_april.md")
+    assert classify_document(doc) == "ad_report"
+    out = DocumentExtractor(test_settings).extract(doc, doc_type="auto")
+    assert out.doc_type == "ad_report"
+    assert isinstance(out.data, AdReportData)
+    assert out.data.report_number == "ADR-2026-0412"
+    assert out.data.account_id == "ACT-998877"
+    assert out.data.tax_rate == 0.12
+    assert out.data.tax_amount == 1200000.0
+    assert out.data.withholding_tax_rate == 0.02
+    assert out.data.withholding_tax_amount == 200000.0
+    assert out.data.total_amount == 11200000.0
+    assert len(out.data.line_items) == 2
+
+    csv_text = (
+        "VENDOR REPORT\n"
+        "Report No: RPT-2026-9901\n"
+        "Issue Date: 2026-05-01\n"
+        "Vendor: Google Ads APAC\n"
+        "Client: Global Brand Co\n"
+        "Campaign,Units,Rate,Spend\n"
+        'Search Brand,100,$12.50,"$1,250.00"\n'
+        "Subtotal: $1,250.00\n"
+        "VAT 10%: $125.00\n"
+        "Grand Total: $1,375.00\n"
+    )
+    csv_doc = ingest_text(csv_text, filename="google_ads.csv")
+    csv_out = DocumentExtractor(test_settings).extract(csv_doc, doc_type="auto")
+    assert csv_out.doc_type == "ad_report"
+    assert isinstance(csv_out.data, AdReportData)
+    assert len(csv_out.data.line_items) == 1
+    assert csv_out.data.line_items[0].line_total == 1250.0
+    assert csv_out.data.total_amount == 1375.0
+
+
+def test_openai_compatible_custom_base_url_preserves_model(
+    monkeypatch: pytest.MonkeyPatch, test_settings: Settings
+) -> None:
+    settings = test_settings.model_copy(
+        update={
+            "openai_api_key": "compat-secret",
+            "openai_base_url": "https://api.together.xyz/v1",
+            "model": "Qwen/Qwen2.5-VL-72B-Instruct",
+        }
+    )
+    mock_payload = {
+        "merchant_name": "Compat Cafe",
+        "transaction_date": "2026-06-05",
+        "receipt_number": "RCPT-COMPAT-1",
+        "payment_method": "QRIS",
+        "currency": "IDR",
+        "line_items": [{"description": "Kopi", "quantity": 1, "unit_price": 25000.0, "line_total": 25000.0}],
+        "tax_amount": 0.0,
+        "total_amount": 25000.0,
+    }
+
+    class FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {"choices": [{"message": {"content": json.dumps(mock_payload)}}]}
+
+    def fake_post(self: httpx.Client, url: str, **kwargs: Any) -> FakeResp:
+        assert url == "https://api.together.xyz/v1/chat/completions"
+        assert kwargs["json"]["model"] == "Qwen/Qwen2.5-VL-72B-Instruct"
+        return FakeResp()
+
+    monkeypatch.setattr(httpx.Client, "post", fake_post)
+    doc = ingest_text("RECEIPT\nMerchant: Compat Cafe", filename="c.txt")
+    out = DocumentExtractor(settings).extract(doc, doc_type="receipt", provider_override="openai")
+    assert out.data.total_amount == 25000.0

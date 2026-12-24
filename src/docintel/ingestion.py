@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import csv
 import io
 import mimetypes
 import re
@@ -10,8 +11,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-import fitz  # PyMuPDF
-import pdfplumber
+try:
+    import fitz  # PyMuPDF
+except ImportError:  # pragma: no cover - optional runtime fallback
+    fitz = None  # type: ignore[assignment]
+
+try:
+    import pdfplumber
+except ImportError:  # pragma: no cover - optional runtime fallback
+    pdfplumber = None  # type: ignore[assignment]
+
+try:
+    from pypdf import PdfReader as _PypdfReader
+except ImportError:  # pragma: no cover - optional runtime fallback
+    _PypdfReader = None  # type: ignore[assignment]
+
 from PIL import Image, UnidentifiedImageError
 
 SourceFormat = Literal["pdf", "image", "text"]
@@ -54,7 +68,7 @@ def _clean_cell(cell: Any) -> str:
     return " ".join(str(cell).replace("\n", " ").split()).strip()
 
 
-def _reconstruct_visual_lines(page: fitz.Page, y_tolerance: float = 3.5) -> tuple[list[str], list[list[str]]]:
+def _reconstruct_visual_lines(page: Any, y_tolerance: float = 3.5) -> tuple[list[str], list[list[str]]]:
     """Group PyMuPDF word bounding boxes by visual row for borderless tables & multi-column layouts."""
     words = page.get_text("words")  # (x0, y0, x1, y1, word, block_no, line_no, word_no)
     if not words:
@@ -117,54 +131,82 @@ def ingest_pdf_bytes(
     reconstructed_rows_all: list[list[str]] = []
 
     safe_name = sanitize_filename(filename, default="document.pdf")
-    try:
-        with fitz.open(stream=content, filetype="pdf") as pdf_doc:
-            page_count = len(pdf_doc)
-            for page_idx in range(page_count):
-                page = pdf_doc[page_idx]
-                page_blocks = page.get_text("blocks")
-                page_blocks_sorted = sorted(page_blocks, key=lambda b: (round(b[1], 1), round(b[0], 1)))
+    page_count = 0
 
-                for blk in page_blocks_sorted:
-                    text = str(blk[4]).strip()
-                    if not text:
-                        continue
-                    blocks.append(
-                        {
-                            "page": page_idx + 1,
-                            "bbox": [round(float(blk[0]), 2), round(float(blk[1]), 2), round(float(blk[2]), 2), round(float(blk[3]), 2)],
-                            "text": text,
-                        }
-                    )
+    if fitz is not None:
+        try:
+            with fitz.open(stream=content, filetype="pdf") as pdf_doc:
+                page_count = len(pdf_doc)
+                for page_idx in range(page_count):
+                    page = pdf_doc[page_idx]
+                    page_blocks = page.get_text("blocks")
+                    page_blocks_sorted = sorted(page_blocks, key=lambda b: (round(b[1], 1), round(b[0], 1)))
 
-                visual_lines, col_rows = _reconstruct_visual_lines(page)
-                all_lines.extend(visual_lines)
-                if col_rows:
-                    reconstructed_rows_all.extend(col_rows)
+                    for blk in page_blocks_sorted:
+                        text = str(blk[4]).strip()
+                        if not text:
+                            continue
+                        blocks.append(
+                            {
+                                "page": page_idx + 1,
+                                "bbox": [round(float(blk[0]), 2), round(float(blk[1]), 2), round(float(blk[2]), 2), round(float(blk[3]), 2)],
+                                "text": text,
+                            }
+                        )
 
-                if render_images and page_idx < max_render_pages:
-                    pix = page.get_pixmap(dpi=150)
-                    png_bytes = pix.tobytes("png")
-                    page_images_b64.append(base64.b64encode(png_bytes).decode("ascii"))
-    except (fitz.FileDataError, RuntimeError, ValueError) as exc:
-        raise ValueError(f"Invalid or corrupted PDF file '{safe_name}'.") from exc
+                    visual_lines, col_rows = _reconstruct_visual_lines(page)
+                    all_lines.extend(visual_lines)
+                    if col_rows:
+                        reconstructed_rows_all.extend(col_rows)
+
+                    if render_images and page_idx < max_render_pages:
+                        pix = page.get_pixmap(dpi=150)
+                        png_bytes = pix.tobytes("png")
+                        page_images_b64.append(base64.b64encode(png_bytes).decode("ascii"))
+        except (fitz.FileDataError, RuntimeError, ValueError) as exc:
+            raise ValueError(f"Invalid or corrupted PDF file '{safe_name}'.") from exc
+    elif _PypdfReader is not None:  # pragma: no cover - optional pypdf fallback
+        try:
+            reader = _PypdfReader(io.BytesIO(content))
+            page_count = len(reader.pages)
+            for page_idx, page in enumerate(reader.pages):
+                extracted = (page.extract_text() or "").replace("\r\n", "\n").replace("\r", "\n")
+                for line in extracted.splitlines():
+                    cleaned = line.strip()
+                    if cleaned:
+                        all_lines.append(cleaned)
+                        blocks.append({"page": page_idx + 1, "bbox": [0, 0, 600, 14], "text": cleaned})
+        except Exception as exc:
+            raise ValueError(f"Invalid or corrupted PDF file '{safe_name}'.") from exc
+    elif pdfplumber is None:  # pragma: no cover - no PDF backend installed
+        raise ValueError(
+            f"Cannot parse PDF '{safe_name}': install PyMuPDF, pdfplumber, or pypdf."
+        )
 
     # Use pdfplumber for bordered/ruled structured table extraction
-    try:
-        with pdfplumber.open(io.BytesIO(content)) as plumber_pdf:
-            for page in plumber_pdf.pages:
-                extracted_tables = page.extract_tables() or []
-                for tbl in extracted_tables:
-                    cleaned_table = [
-                        [_clean_cell(cell) for cell in row]
-                        for row in tbl
-                        if row and any(_clean_cell(cell) for cell in row)
-                    ]
-                    if cleaned_table:
-                        tables.append(cleaned_table)
-    except Exception:
-        # Fallback cleanly to PyMuPDF reconstructed rows if pdfplumber fails on malformed streams
-        pass
+    if pdfplumber is not None:
+        try:
+            with pdfplumber.open(io.BytesIO(content)) as plumber_pdf:
+                if page_count == 0:
+                    page_count = len(plumber_pdf.pages)
+                for page in plumber_pdf.pages:
+                    if fitz is None and _PypdfReader is None:
+                        text = (page.extract_text() or "").strip()
+                        all_lines.extend(line.strip() for line in text.splitlines() if line.strip())
+                    extracted_tables = page.extract_tables() or []
+                    for tbl in extracted_tables:
+                        cleaned_table = [
+                            [_clean_cell(cell) for cell in row]
+                            for row in tbl
+                            if row and any(_clean_cell(cell) for cell in row)
+                        ]
+                        if cleaned_table:
+                            tables.append(cleaned_table)
+        except Exception:
+            if fitz is None and _PypdfReader is None:
+                raise ValueError(f"Invalid or corrupted PDF file '{safe_name}'.") from None
+            # Fallback cleanly to PyMuPDF reconstructed rows if pdfplumber fails on malformed streams
+            pass
 
     if reconstructed_rows_all:
         tables.append(reconstructed_rows_all)
@@ -231,8 +273,9 @@ def ingest_text(text: str, filename: str = "document.txt") -> IngestedDocument:
     lines = [line.strip() for line in clean_text.splitlines() if line.strip()]
     blocks = [{"page": 1, "bbox": [0, idx * 14, 600, (idx + 1) * 14], "text": line} for idx, line in enumerate(lines)]
 
-    # Detect tabular lines delimited by tabs, pipes, or wide spacing
+    # Detect tabular lines delimited by pipes (Markdown), tabs (TSV), or commas (CSV)
     table_rows: list[list[str]] = []
+    csv_rows: list[list[str]] = []
     for line in lines:
         if "|" in line:
             parts = [p.strip() for p in line.strip("|").split("|")]
@@ -242,8 +285,17 @@ def ingest_text(text: str, filename: str = "document.txt") -> IngestedDocument:
             parts = [p.strip() for p in line.split("\t") if p.strip()]
             if len(parts) >= 3:
                 table_rows.append(parts)
+        elif line.count(",") >= 3:
+            parsed_csv = next(csv.reader([line]), [])
+            cleaned_csv = [cell.strip() for cell in parsed_csv if cell is not None]
+            if len(cleaned_csv) >= 4:
+                csv_rows.append(cleaned_csv)
 
-    tables = [table_rows] if table_rows else []
+    tables: list[list[list[str]]] = []
+    if table_rows:
+        tables.append(table_rows)
+    if len(csv_rows) >= 2:
+        tables.append(csv_rows)
     return IngestedDocument(
         filename=safe_name,
         mime_type="text/plain",

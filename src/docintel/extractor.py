@@ -13,6 +13,7 @@ import httpx
 from docintel.config import Settings
 from docintel.ingestion import IngestedDocument
 from docintel.schemas import (
+    AdReportData,
     DocType,
     DocTypeRequest,
     DocumentData,
@@ -88,6 +89,16 @@ DOC_TITLE_NOISE = {
     "kwitansi",
     "nota",
     "nota penjualan",
+    "ad report",
+    "ad billing report",
+    "ad spend report",
+    "advertising report",
+    "vendor report",
+    "vendor billing statement",
+    "campaign billing report",
+    "performance report",
+    "laporan iklan",
+    "laporan vendor",
 }
 
 SUMMARY_ROW_KEYWORDS = (
@@ -104,7 +115,13 @@ SUMMARY_ROW_KEYWORDS = (
     "total pembayaran",
     "total order",
     "total po",
+    "net payable",
+    "total dibayar",
     "ppn",
+    "pph",
+    "pph 23",
+    "withholding",
+    "withholding tax",
     "vat",
     "sales tax",
     "pajak",
@@ -112,6 +129,7 @@ SUMMARY_ROW_KEYWORDS = (
     "tax",
     "discount",
     "diskon",
+    "potongan",
     "cash",
     "tunai",
     "change",
@@ -125,6 +143,10 @@ TABLE_HEADER_KEYWORDS = (
     "description",
     "deskripsi",
     "uraian",
+    "campaign",
+    "placement",
+    "channel",
+    "platform",
     "item",
     "barang",
     "produk",
@@ -132,14 +154,20 @@ TABLE_HEADER_KEYWORDS = (
     "service",
     "qty",
     "quantity",
+    "units",
+    "clicks",
     "jumlah",
     "unit price",
     "harga satuan",
     "harga",
     "price",
     "rate",
+    "cpm",
+    "cpc",
     "line total",
     "amount",
+    "spend",
+    "cost",
     "total",
 )
 
@@ -184,7 +212,7 @@ def parse_money(raw: str | float | int | None) -> float | None:
     """Parse Indonesian (Rp 1.250.000,00) and English ($1,250.00) currency strings into float."""
     if raw is None:
         return None
-    if isinstance(raw, (int, float)):
+    if isinstance(raw, int | float):
         return float(raw)
 
     cleaned = str(raw).strip()
@@ -294,7 +322,7 @@ def parse_date(raw: str | None) -> str | None:
 
 
 def classify_document(doc: IngestedDocument) -> DocType:
-    """Classify an ingested document into invoice, purchase_order, or receipt."""
+    """Classify an ingested document into invoice, purchase_order, receipt, or ad_report."""
     text_lower = doc.raw_text.lower()
     header_lower = "\n".join(doc.lines[:7]).lower()
 
@@ -330,9 +358,27 @@ def classify_document(doc: IngestedDocument) -> DocType:
             (r"\bterima kasih\b|\bthank you\b", 2.0),
             (r"\btransaction date\b|\btgl\.?\s*transaksi\b|\btanggal transaksi\b", 3.0),
         ],
+        "ad_report": [
+            (r"\bad\s*(?:report|billing|spend|statement)\b", 6.0),
+            (r"\bvendor\s*(?:report|statement|billing)\b", 6.0),
+            (r"\bcampaign\s*(?:report|billing|spend|performance)\b", 5.5),
+            (r"\badvertising\s*(?:report|statement|billing)\b", 5.5),
+            (r"\blaporan\s*(?:iklan|vendor|kampanye)\b", 6.0),
+            (r"\breport\s*(?:no\.?|number|#)\b|\bno\.?\s*laporan\b", 4.5),
+            (r"\b(?:adr|rep|rpt|cmp)[-/]\d", 4.0),
+            (r"\bbilling\s*period\b|\bperiode\s*(?:tagihan|laporan)\b", 4.0),
+            (r"\baccount\s*id\b|\bad\s*account\b|\bid\s*akun\b", 3.5),
+            (r"\b(?:impressions|clicks|cpm|cpc|roas|ctr|ad\s*spend)\b", 3.0),
+            (r"\b(?:meta\s*ads|google\s*ads|tiktok\s*ads|shopee\s*ads)\b", 3.0),
+        ],
     }
 
-    scores: dict[DocType, float] = {"invoice": 0.0, "purchase_order": 0.0, "receipt": 0.0}
+    scores: dict[DocType, float] = {
+        "invoice": 0.0,
+        "purchase_order": 0.0,
+        "receipt": 0.0,
+        "ad_report": 0.0,
+    }
     for doc_type, patterns in signals.items():
         for pattern, weight in patterns:
             if re.search(pattern, text_lower):
@@ -422,6 +468,32 @@ def _extract_money_on_label(lines: list[str], label_patterns: list[str], exclude
     return None, "missing"
 
 
+def _extract_rate_on_label(
+    lines: list[str],
+    label_patterns: list[str],
+    exclude_patterns: list[str] | None = None,
+) -> tuple[float | None, str]:
+    """Extract a percentage rate (e.g. '11%', '12%', '2.5%') from a line matching one of the labels."""
+    exclude_patterns = exclude_patterns or []
+    for line in reversed(lines):
+        if any(re.search(ex, line, re.IGNORECASE) for ex in exclude_patterns):
+            continue
+        for pat in label_patterns:
+            m = re.search(rf"(?:^|\s|\|)(?:{pat})\b", line, re.IGNORECASE)
+            if m:
+                tail = line[m.start() :]
+                pct_match = re.search(r"(\d+(?:[.,]\d+)?)\s*%", tail)
+                if pct_match:
+                    raw_num = pct_match.group(1).replace(",", ".")
+                    try:
+                        rate = round(float(raw_num) / 100.0, 6)
+                        if 0.0 <= rate <= 1.0:
+                            return rate, "summary"
+                    except ValueError:
+                        continue
+    return None, "missing"
+
+
 def _is_summary_row(text: str) -> bool:
     low = text.lower().strip()
     if not low:
@@ -460,13 +532,41 @@ def _extract_items_from_table(table: list[list[str]]) -> list[LineItem]:
             header_idx = r_idx
             for c_idx, cell in enumerate(row):
                 low = cell.lower()
-                if any(k in low for k in ("desc", "desk", "uraian", "item", "barang", "produk", "menu", "service")) and "desc" not in col_map:
+                if (
+                    any(
+                        k in low
+                        for k in (
+                            "desc",
+                            "desk",
+                            "uraian",
+                            "campaign",
+                            "placement",
+                            "channel",
+                            "platform",
+                            "item",
+                            "barang",
+                            "produk",
+                            "menu",
+                            "service",
+                        )
+                    )
+                    and "desc" not in col_map
+                ):
                     col_map["desc"] = c_idx
-                elif any(k in low for k in ("qty", "quantity", "jumlah")) and "total" not in low and "harga" not in low and "qty" not in col_map:
+                elif (
+                    any(k in low for k in ("qty", "quantity", "units", "clicks", "jumlah"))
+                    and "total" not in low
+                    and "harga" not in low
+                    and "qty" not in col_map
+                ):
                     col_map["qty"] = c_idx
-                elif any(k in low for k in ("unit price", "harga satuan", "price", "harga", "rate")) and "total" not in low and "price" not in col_map:
+                elif (
+                    any(k in low for k in ("unit price", "harga satuan", "price", "harga", "rate", "cpm", "cpc"))
+                    and "total" not in low
+                    and "price" not in col_map
+                ):
                     col_map["price"] = c_idx
-                elif any(k in low for k in ("line total", "total", "amount", "subtotal", "jumlah harga")):
+                elif any(k in low for k in ("line total", "total", "amount", "spend", "cost", "subtotal", "jumlah harga")):
                     col_map["total"] = c_idx
             break
 
@@ -674,19 +774,51 @@ def _extract_invoice_local(doc: IngestedDocument) -> RawExtractionOutput:
     subtotal, src = _extract_money_on_label(lines, [r"subtotal", r"sub\s*-?\s*total", r"dpp", r"jumlah\s*sebelum\s*pajak"])
     sources["subtotal"] = src
 
+    discount, src = _extract_money_on_label(
+        lines,
+        [r"discount", r"diskon", r"potongan(?:\s*harga)?"],
+        exclude_patterns=[r"pph", r"withholding"],
+    )
+    sources["discount"] = src
+
+    tax_rate, src = _extract_rate_on_label(
+        lines,
+        [r"ppn", r"vat", r"sales\s*tax", r"tax(?:\s*amount)?", r"pajak"],
+        exclude_patterns=[r"tax\s*invoice", r"faktur\s*pajak", r"npwp", r"sebelum\s*pajak", r"pph", r"withholding"],
+    )
+    sources["tax_rate"] = src
+
     tax_amount, src = _extract_money_on_label(
         lines,
         [r"ppn", r"vat", r"sales\s*tax", r"tax(?:\s*amount)?", r"pajak"],
-        exclude_patterns=[r"tax\s*invoice", r"faktur\s*pajak", r"npwp", r"sebelum\s*pajak"],
+        exclude_patterns=[r"tax\s*invoice", r"faktur\s*pajak", r"npwp", r"sebelum\s*pajak", r"pph", r"withholding"],
     )
     sources["tax_amount"] = src
+
+    withholding_tax_rate, src = _extract_rate_on_label(
+        lines,
+        [r"pph(?:\s*\d+)?", r"withholding(?:\s*tax)?"],
+    )
+    sources["withholding_tax_rate"] = src
+
+    withholding_tax_amount, src = _extract_money_on_label(
+        lines,
+        [r"pph(?:\s*\d+)?", r"withholding(?:\s*tax)?"],
+    )
+    sources["withholding_tax_amount"] = src
 
     total_amount, src = _extract_money_on_label(
         lines,
         [r"grand\s*total", r"total\s*amount", r"total\s*due", r"amount\s*due", r"total\s*tagihan", r"total\s*bayar", r"total\s*pembayaran", r"total"],
-        exclude_patterns=[r"sub\s*-?\s*total", r"line\s*total", r"unit\s*price", r"qty", r"quantity"],
+        exclude_patterns=[r"sub\s*-?\s*total", r"line\s*total", r"unit\s*price", r"qty", r"quantity", r"net\s*payable", r"total\s*dibayar"],
     )
     sources["total_amount"] = src
+
+    net_payable, src = _extract_money_on_label(
+        lines,
+        [r"net\s*payable", r"total\s*dibayar", r"jumlah\s*dibayar", r"sisa\s*tagihan"],
+    )
+    sources["net_payable"] = src
 
     data = InvoiceData(
         invoice_number=inv_no,
@@ -698,8 +830,13 @@ def _extract_invoice_local(doc: IngestedDocument) -> RawExtractionOutput:
         currency=currency,
         line_items=line_items,
         subtotal=subtotal,
+        discount=discount,
+        tax_rate=tax_rate,
         tax_amount=tax_amount,
+        withholding_tax_rate=withholding_tax_rate,
+        withholding_tax_amount=withholding_tax_amount,
         total_amount=total_amount,
+        net_payable=net_payable,
     )
     return RawExtractionOutput(doc_type="invoice", data=data, field_sources=sources, raw_fields=raw_fields, provider="local")
 
@@ -863,6 +1000,169 @@ def _extract_receipt_local(doc: IngestedDocument) -> RawExtractionOutput:
     return RawExtractionOutput(doc_type="receipt", data=data, field_sources=sources, raw_fields=raw_fields, provider="local")
 
 
+def _extract_ad_report_local(doc: IngestedDocument) -> RawExtractionOutput:
+    lines = doc.lines
+    tables = doc.tables
+    sources: dict[str, str] = {}
+    raw_fields: dict[str, Any] = {}
+
+    currency = detect_currency(doc.raw_text)
+    sources["currency"] = "regex"
+
+    report_no, src = _extract_labeled_value(
+        lines,
+        tables,
+        [
+            r"report\s*(?:no\.?|number|id|#)",
+            r"statement\s*(?:no\.?|number|id|#)",
+            r"no\.?\s*laporan",
+            r"nomor\s*laporan",
+            r"invoice\s*(?:no\.?|number|#)",
+        ],
+        allow_next_line=False,
+    )
+    if not report_no:
+        m = re.search(r"\b((?:ADR|REP|RPT|CMP)[-/][A-Z0-9-]{3,})\b", doc.raw_text)
+        if m:
+            report_no, src = m.group(1), "regex"
+    sources["report_number"] = src
+
+    billing_period, src = _extract_labeled_value(
+        lines,
+        tables,
+        [r"billing\s*period", r"reporting\s*period", r"periode\s*(?:tagihan|laporan)", r"period"],
+        allow_next_line=False,
+    )
+    sources["billing_period"] = src
+
+    issue_raw, src = _extract_labeled_value(
+        lines,
+        tables,
+        [r"issue\s*date", r"report\s*date", r"statement\s*date", r"tanggal\s*laporan", r"tanggal", r"date"],
+        allow_next_line=False,
+    )
+    raw_fields["issue_date"] = issue_raw
+    issue_date = parse_date(issue_raw) if issue_raw else None
+    sources["issue_date"] = src if issue_date else ("unparsed" if issue_raw else "missing")
+
+    due_raw, src = _extract_labeled_value(
+        lines,
+        tables,
+        [r"due\s*date", r"payment\s*due", r"jatuh\s*tempo"],
+        allow_next_line=False,
+    )
+    raw_fields["due_date"] = due_raw
+    due_date = parse_date(due_raw) if due_raw else None
+    sources["due_date"] = src if due_date else ("unparsed" if due_raw else "missing")
+
+    vendor_name, src = _extract_labeled_value(
+        lines,
+        tables,
+        [r"vendor(?:\s*name)?", r"platform", r"publisher", r"agency", r"from", r"penyelenggara"],
+    )
+    if not vendor_name:
+        inferred = _infer_top_entity_name(lines)
+        if inferred:
+            vendor_name, src = inferred, "header"
+    sources["vendor_name"] = src
+
+    npwp_raw, src = _extract_labeled_value(lines, tables, [r"vendor\s*npwp", r"npwp"], allow_next_line=False)
+    vendor_npwp = None
+    if npwp_raw:
+        m = NPWP_PATTERN.search(npwp_raw) or NPWP_16_PATTERN.search(npwp_raw)
+        vendor_npwp = m.group(0) if m else npwp_raw
+    else:
+        m = NPWP_PATTERN.search(doc.raw_text)
+        if m:
+            vendor_npwp, src = m.group(0), "regex"
+    sources["vendor_npwp"] = src
+
+    client_name, src = _extract_labeled_value(
+        lines,
+        tables,
+        [r"client(?:\s*name)?", r"advertiser", r"bill\s*to", r"customer", r"klien", r"pengiklan"],
+    )
+    sources["client_name"] = src
+
+    account_id, src = _extract_labeled_value(
+        lines,
+        tables,
+        [r"account\s*id", r"ad\s*account(?:\s*id)?", r"id\s*akun"],
+        allow_next_line=False,
+    )
+    sources["account_id"] = src
+
+    line_items, item_src = _extract_line_items(doc)
+    sources["line_items"] = item_src
+
+    subtotal, src = _extract_money_on_label(
+        lines,
+        [r"subtotal", r"sub\s*-?\s*total", r"total\s*spend", r"media\s*spend", r"dpp"],
+    )
+    sources["subtotal"] = src
+
+    discount, src = _extract_money_on_label(
+        lines,
+        [r"discount", r"diskon", r"credit", r"promo\s*credit", r"potongan"],
+        exclude_patterns=[r"pph", r"withholding"],
+    )
+    sources["discount"] = src
+
+    tax_rate, src = _extract_rate_on_label(
+        lines,
+        [r"ppn", r"vat", r"sales\s*tax", r"tax(?:\s*amount)?", r"pajak"],
+        exclude_patterns=[r"npwp", r"pph", r"withholding"],
+    )
+    sources["tax_rate"] = src
+
+    tax_amount, src = _extract_money_on_label(
+        lines,
+        [r"ppn", r"vat", r"sales\s*tax", r"tax(?:\s*amount)?", r"pajak"],
+        exclude_patterns=[r"npwp", r"pph", r"withholding"],
+    )
+    sources["tax_amount"] = src
+
+    withholding_tax_rate, src = _extract_rate_on_label(
+        lines,
+        [r"pph(?:\s*\d+)?", r"withholding(?:\s*tax)?"],
+    )
+    sources["withholding_tax_rate"] = src
+
+    withholding_tax_amount, src = _extract_money_on_label(
+        lines,
+        [r"pph(?:\s*\d+)?", r"withholding(?:\s*tax)?"],
+    )
+    sources["withholding_tax_amount"] = src
+
+    total_amount, src = _extract_money_on_label(
+        lines,
+        [r"grand\s*total", r"total\s*amount", r"total\s*due", r"amount\s*due", r"total\s*billing", r"total\s*tagihan", r"total"],
+        exclude_patterns=[r"sub\s*-?\s*total", r"total\s*spend", r"line\s*total", r"unit\s*price", r"qty"],
+    )
+    sources["total_amount"] = src
+
+    data = AdReportData(
+        report_number=report_no,
+        billing_period=billing_period,
+        issue_date=issue_date or issue_raw,
+        due_date=due_date or due_raw,
+        vendor_name=vendor_name,
+        vendor_npwp=vendor_npwp,
+        client_name=client_name,
+        account_id=account_id,
+        currency=currency,
+        line_items=line_items,
+        subtotal=subtotal,
+        discount=discount,
+        tax_rate=tax_rate,
+        tax_amount=tax_amount,
+        withholding_tax_rate=withholding_tax_rate,
+        withholding_tax_amount=withholding_tax_amount,
+        total_amount=total_amount,
+    )
+    return RawExtractionOutput(doc_type="ad_report", data=data, field_sources=sources, raw_fields=raw_fields, provider="local")
+
+
 def _strip_json_fences(raw_text: str) -> str:
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
@@ -984,7 +1284,11 @@ def _extract_via_openai(doc: IngestedDocument, doc_type: DocType, settings: Sett
     for img_b64 in doc.page_images_b64[:2]:
         content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}})
 
-    model_name = settings.model if any(k in settings.model.lower() for k in ("gpt", "o1", "o3", "o4")) else "gpt-4o-mini"
+    is_custom_openai_compat = settings.openai_base_url.rstrip("/") != "https://api.openai.com/v1"
+    if is_custom_openai_compat and settings.model:
+        model_name = settings.model
+    else:
+        model_name = settings.model if any(k in settings.model.lower() for k in ("gpt", "o1", "o3", "o4")) else "gpt-4o-mini"
     url = f"{settings.openai_base_url}/chat/completions"
     payload: dict[str, Any] = {
         "model": model_name,
@@ -1035,6 +1339,8 @@ class DocumentExtractor:
                 return _extract_invoice_local(doc)
             if resolved_type == "purchase_order":
                 return _extract_po_local(doc)
+            if resolved_type == "ad_report":
+                return _extract_ad_report_local(doc)
             return _extract_receipt_local(doc)
 
         if provider == "ollama":

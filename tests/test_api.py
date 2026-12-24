@@ -176,3 +176,61 @@ def test_upload_security_corrupt_files_sanitization_and_size_limit(tmp_path: Pat
         )
         assert ok_resp.status_code == 200
         assert ok_resp.json()["filename"] == "receipt.txt"
+
+
+def test_ad_report_and_duplicate_invoice_detection_via_api(client: TestClient) -> None:
+    ad_text = (
+        "AD BILLING REPORT\n"
+        "Report No: ADR-2026-API1\n"
+        "Issue Date: 2026-06-01\n"
+        "Due Date: 2026-06-15\n"
+        "Vendor: PT Media Digital\n"
+        "NPWP: 01.234.567.8-012.000\n"
+        "Client: PT Brand Lokal\n"
+        "| Campaign | Units | Rate | Spend |\n"
+        "| Brand Launch | 2 | Rp 2.500.000 | Rp 5.000.000 |\n"
+        "Subtotal: Rp 5.000.000\n"
+        "PPN 12%: Rp 600.000\n"
+        "Grand Total: Rp 5.600.000\n"
+    )
+    resp = client.post("/v1/extract", json={"filename": "ad.md", "doc_type": "auto", "text": ad_text})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["doc_type"] == "ad_report"
+    assert body["status"] == "APPROVED"
+    assert body["reconciliation_passed"] is True
+
+    # Filter queue by ad_report
+    ad_jobs = client.get("/v1/jobs?doc_type=ad_report").json()
+    assert len(ad_jobs) == 1
+
+    # Batch extract with duplicate invoice ID
+    dup_inv = (
+        "COMMERCIAL INVOICE\n"
+        "Invoice No: INV-2026-DUP99\n"
+        "Issue Date: 2026-06-01\n"
+        "Due Date: 2026-06-30\n"
+        "Vendor: Acme Corp\n"
+        "Bill To: Client Corp\n"
+        "| Description | Qty | Unit Price | Line Total |\n"
+        "| Support | 1 | $1,000.00 | $1,000.00 |\n"
+        "Subtotal: $1,000.00\n"
+        "VAT 10%: $100.00\n"
+        "Grand Total: $1,100.00\n"
+    )
+    batch_resp = client.post(
+        "/v1/extract/batch",
+        json={
+            "documents": [
+                {"filename": "inv1.txt", "doc_type": "invoice", "text": dup_inv},
+                {"filename": "inv2.txt", "doc_type": "invoice", "text": dup_inv},
+            ]
+        },
+    )
+    assert batch_resp.status_code == 200
+    batch = batch_resp.json()
+    assert batch["total"] == 2
+    assert batch["approved"] == 1
+    assert batch["needs_review"] == 1
+    assert batch["duplicate_ids"] == ["INV-2026-DUP99"]
+    assert batch["discrepancy_summary"].get("DUPLICATE_INVOICE_ID") == 1

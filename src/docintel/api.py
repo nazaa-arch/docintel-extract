@@ -16,7 +16,7 @@ from pydantic import ValidationError
 from docintel import __version__
 from docintel.config import Settings, get_settings
 from docintel.ingestion import sanitize_filename
-from docintel.pipeline import DocumentIntelligencePipeline
+from docintel.pipeline import DocumentIntelligencePipeline, summarize_batch
 from docintel.review_store import ExportFormat, ReviewStore
 from docintel.schemas import (
     BatchExtractResponse,
@@ -187,7 +187,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(status_code=422, detail="Multipart request must include a 'file' field.")
 
             doc_type_raw = str(form.get("doc_type") or "auto").lower()
-            if doc_type_raw not in {"auto", "invoice", "purchase_order", "receipt"}:
+            if doc_type_raw not in {"auto", "invoice", "purchase_order", "receipt", "ad_report"}:
                 raise HTTPException(status_code=422, detail=f"Invalid doc_type '{doc_type_raw}'.")
             provider_raw = form.get("provider")
             provider_override = str(provider_raw).strip() if provider_raw else None
@@ -247,7 +247,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if "multipart/form-data" in content_type:
             form = await request.form()
             doc_type_raw = str(form.get("doc_type") or "auto").lower()
-            if doc_type_raw not in {"auto", "invoice", "purchase_order", "receipt"}:
+            if doc_type_raw not in {"auto", "invoice", "purchase_order", "receipt", "ad_report"}:
                 raise HTTPException(status_code=422, detail=f"Invalid doc_type '{doc_type_raw}'.")
             provider_raw = form.get("provider")
             provider_override = str(provider_raw).strip() if provider_raw else None
@@ -306,19 +306,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 except Exception as exc:
                     raise _handle_extraction_error(exc) from exc
 
-        approved = sum(1 for r in results if r.status == "APPROVED")
-        needs_review = sum(1 for r in results if r.status == "NEEDS_REVIEW")
-        return BatchExtractResponse(
-            total=len(results),
-            approved=approved,
-            needs_review=needs_review,
-            results=results,
-        )
+        return summarize_batch(results)
 
     @app.get("/v1/jobs", response_model=list[ExtractionResult], tags=["HITL Review Queue"])
     async def list_jobs(
         status: Literal["APPROVED", "NEEDS_REVIEW", "REVIEWED"] | None = Query(default=None),
-        doc_type: Literal["invoice", "purchase_order", "receipt"] | None = Query(default=None),
+        doc_type: Literal["invoice", "purchase_order", "receipt", "ad_report"] | None = Query(default=None),
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> list[ExtractionResult]:

@@ -26,13 +26,13 @@ REPORT_PATH = REPO_ROOT / "eval" / "latest_report.json"
 def _normalize_scalar(val: Any) -> Any:
     if val is None:
         return None
-    if isinstance(val, (int, float)):
+    if isinstance(val, int | float):
         return round(float(val), 2)
     return " ".join(str(val).strip().lower().split())
 
 
 def _scalars_match(pred: Any, truth: Any) -> bool:
-    if isinstance(pred, (int, float)) and isinstance(truth, (int, float)):
+    if isinstance(pred, int | float) and isinstance(truth, int | float):
         return abs(float(pred) - float(truth)) <= 0.02
     return _normalize_scalar(pred) == _normalize_scalar(truth)
 

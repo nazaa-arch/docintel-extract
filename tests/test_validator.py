@@ -105,3 +105,100 @@ def test_receipt_reconciliation_detects_tax_plus_items_error() -> None:
     outcome = validate_extraction("receipt", rcpt)
     assert outcome.reconciliation_passed is False
     assert outcome.status == "NEEDS_REVIEW"
+    assert any(f.code == "ARITHMETIC_MISMATCH" for f in outcome.discrepancy_flags)
+
+
+def test_invoice_decimal_discount_ppn_12_pph_23_and_net_payable() -> None:
+    invoice = InvoiceData(
+        invoice_number="INV-2026-PPN12",
+        issue_date="2026-06-01",
+        due_date="2026-06-30",
+        vendor_name="PT Digital Media Nusantara",
+        vendor_npwp="01.234.567.8-012.000",
+        buyer_name="PT Klien Enterprise",
+        currency="IDR",
+        line_items=[
+            LineItem(description="Cloud Compute", quantity=2, unit_price=5500000.0, line_total=11000000.0),
+        ],
+        discount=1000000.0,
+        subtotal=10000000.0,
+        tax_rate=0.12,
+        tax_amount=1200000.0,
+        withholding_tax_rate=0.02,
+        withholding_tax_amount=200000.0,
+        total_amount=11200000.0,
+        net_payable=11000000.0,
+    )
+    outcome = validate_extraction("invoice", invoice)
+    assert outcome.reconciliation_passed is True
+    assert outcome.status == "APPROVED"
+    assert outcome.discrepancy_flags == []
+
+
+def test_tax_mismatch_flag_on_wrong_ppn_rate() -> None:
+    invoice = InvoiceData(
+        invoice_number="INV-2026-TAXERR",
+        issue_date="2026-06-01",
+        due_date="2026-06-30",
+        vendor_name="PT Digital Media Nusantara",
+        vendor_npwp="01.234.567.8-012.000",
+        buyer_name="PT Klien Enterprise",
+        currency="IDR",
+        line_items=[
+            LineItem(description="Consulting", quantity=1, unit_price=10000000.0, line_total=10000000.0),
+        ],
+        subtotal=10000000.0,
+        tax_rate=0.12,
+        tax_amount=1100000.0,  # Should be 1,200,000 for 12% PPN
+        total_amount=11100000.0,
+    )
+    outcome = validate_extraction("invoice", invoice)
+    assert outcome.reconciliation_passed is False
+    assert outcome.status == "NEEDS_REVIEW"
+    codes = {f.code for f in outcome.discrepancy_flags}
+    assert "TAX_MISMATCH" in codes
+
+
+def test_duplicate_invoice_id_and_date_order_flags() -> None:
+    invoice = InvoiceData(
+        invoice_number="INV-2026-DUP01",
+        issue_date="2026-06-20",
+        due_date="2026-06-01",  # precedes issue_date
+        vendor_name="PT Vendor Satu",
+        vendor_npwp="01.234.567.8-012.000",
+        buyer_name="PT Pembeli",
+        currency="IDR",
+        line_items=[
+            LineItem(description="License", quantity=1, unit_price=1000000.0, line_total=1000000.0),
+        ],
+        subtotal=1000000.0,
+        tax_rate=0.11,
+        tax_amount=110000.0,
+        total_amount=1110000.0,
+    )
+    outcome = validate_extraction("invoice", invoice, seen_document_ids={"inv-2026-dup01"})
+    assert outcome.reconciliation_passed is False
+    assert outcome.status == "NEEDS_REVIEW"
+    codes = {f.code for f in outcome.discrepancy_flags}
+    assert {"DUPLICATE_INVOICE_ID", "DATE_ORDER_MISMATCH"} <= codes
+
+
+def test_us_decimal_precision_cents_reconciliation() -> None:
+    invoice = InvoiceData(
+        invoice_number="INV-US-9001",
+        issue_date="2026-06-01",
+        due_date="2026-07-01",
+        vendor_name="Acme Cloud LLC",
+        buyer_name="Global Corp",
+        currency="USD",
+        line_items=[
+            LineItem(description="Seat Pack", quantity=3, unit_price=416.8333, line_total=1250.50),
+        ],
+        subtotal=1250.50,
+        tax_rate=0.08,
+        tax_amount=100.04,
+        total_amount=1350.54,
+    )
+    outcome = validate_extraction("invoice", invoice)
+    assert outcome.reconciliation_passed is True
+    assert outcome.status == "APPROVED"

@@ -31,22 +31,24 @@ flowchart LR
 ## Key Capabilities
 
 - **Multimodal Document Ingestion (`src/docintel/ingestion.py`)**
-  - Dual PDF parsing: `pdfplumber` extracts bordered vector tables while `PyMuPDF` (`fitz`) reconstructs borderless columnar layouts via word bounding-box row grouping.
-  - Image inspection via `Pillow` (format/dimensions verification + PNG base64 encoding for Vision-LLM backends) and UTF-8 plain text support.
+  - Dual PDF parsing with graceful optional backends (`PyMuPDF` / `pdfplumber` / `pypdf`): `pdfplumber` extracts bordered vector tables while `PyMuPDF` (`fitz`) reconstructs borderless columnar layouts via word bounding-box row grouping.
+  - Image inspection via `Pillow` (format/dimensions verification + PNG base64 encoding for Vision-LLM backends) plus Markdown pipe, TSV, and CSV table parsing for plain-text documents.
 - **Hybrid Layout + Vision-LLM Extraction (`src/docintel/extractor.py`)**
-  - Auto-classifies documents into `invoice`, `purchase_order`, or `receipt` when `doc_type="auto"`.
-  - Handles Indonesian (`Rp 1.250.000,00`, `Rp 45.000,-`, `15 Maret 2026`, 15/16-digit `NPWP`, `PPN 11%`, `PB1`) and English (`$1,250.00`, `SGD 3,400.00`, `March 10, 2026`, `VAT`) conventions natively.
-  - Clean `httpx`-based Vision-LLM adapters for `ollama`, `gemini`, and `openai` configured purely via `DOCINTEL_*` environment variables.
-- **Per-Field Confidence Scoring & Arithmetic Reconciliation (`src/docintel/validator.py`)**
+  - Auto-classifies documents into `invoice`, `purchase_order`, `receipt`, or `ad_report` (vendor/ad-billing statements) when `doc_type="auto"`.
+  - Handles Indonesian (`Rp 1.250.000,50`, `Rp 45.000,-`, `15 Maret 2026`, 15/16-digit `NPWP`, `PPN 11%`/`12%`, `PPh 23`, `PB1`) and English (`$1,250.50`, `SGD 3,400.00`, `March 10, 2026`, `VAT`) conventions natively.
+  - Clean `httpx`-based Vision-LLM adapters for `ollama`, `gemini`, and OpenAI-compatible endpoints (`openai` with configurable `DOCINTEL_OPENAI_BASE_URL`) configured purely via `DOCINTEL_*` environment variables.
+- **Strict `Decimal` Arithmetic, Tax Reconciliation & Discrepancy Flags (`src/docintel/validator.py`)**
   - Scores every schema field (`0.0–1.0`) using provenance, format validity (ISO dates, NPWP regex, currency ISO codes, required-field presence), and arithmetic agreement.
-  - Enforces cross-field financial invariants:
+  - Enforces cross-field financial invariants using exact `Decimal` arithmetic:
     - $\text{quantity}_i \times \text{unit\_price}_i = \text{line\_total}_i$ for every line item
-    - $\sum \text{line\_total}_i = \text{subtotal}$ (Invoices) or $\text{total\_amount}$ (Purchase Orders)
-    - $\text{subtotal} + \text{tax\_amount} = \text{total\_amount}$ (Invoices & Receipts)
-    - $\text{due\_date} \ge \text{issue\_date}$ chronology verification
-  - Automatically routes any document with low confidence, missing required fields, malformed NPWP/dates, or arithmetic mismatch to `NEEDS_REVIEW`.
-- **SQLite HITL Review Queue & Batch Export (`src/docintel/review_store.py`)**
-  - Persists jobs in WAL-mode SQLite, supports status/doc-type queue filtering, human correction + re-reconciliation (`POST /v1/jobs/{job_id}/review`), and ERP-ready JSON or flattened CSV export.
+    - $\sum \text{line\_total}_i - \text{discount} = \text{subtotal}$ (Invoices & Ad Reports) or $\text{total\_amount}$ (Purchase Orders)
+    - $\text{subtotal} \times \text{tax\_rate} = \text{tax\_amount}$ (PPN 11%/12%, VAT, PB1) and $\text{subtotal} \times \text{withholding\_tax\_rate} = \text{withholding\_tax\_amount}$ (PPh)
+    - $\text{subtotal} + \text{tax\_amount} = \text{total\_amount}$ and $\text{subtotal} + \text{tax\_amount} - \text{PPh} = \text{net\_payable}$
+    - $\text{due\_date} \ge \text{issue\_date}$ chronology verification and cross-batch/store duplicate ID checks
+  - Emits structured discrepancy flags (`ARITHMETIC_MISMATCH`, `TAX_MISMATCH`, `DUPLICATE_INVOICE_ID`, `MISSING_REQUIRED_FIELD`, `DATE_ORDER_MISMATCH`, `INVALID_NPWP`, `NEGATIVE_AMOUNT`) and automatically routes anomalous documents to `NEEDS_REVIEW`.
+- **Batch Directory Processor, CLI & SQLite HITL Review Queue (`src/docintel/cli.py`, `src/docintel/review_store.py`)**
+  - `docintel` CLI (`extract`, `batch`, `serve`) and `DocumentIntelligencePipeline.process_directory()` scan folders of PDFs/Markdown/CSV/images, flag duplicate invoice IDs across the batch, and export ERP-ready JSON, flattened CSV (with OWASP CSV formula-injection neutralization), and reconciliation summaries.
+  - Persists jobs and discrepancy flags in WAL-mode SQLite, supporting status/doc-type queue filtering and human correction + re-reconciliation (`POST /v1/jobs/{job_id}/review`).
 - **Interactive Dark-Mode Studio UI (`GET /`)**
   - Served directly by FastAPI with zero frontend build step: drag-and-drop uploader, built-in real sample PDF demo buttons, color-coded Field Confidence Visualizer, Arithmetic Audit Trail, Inline HITL Review Editor, and one-click JSON/CSV exports.
 
@@ -80,7 +82,23 @@ Open:
 - **Document Intelligence & HITL Studio UI**: `http://127.0.0.1:8000/`
 - **Interactive OpenAPI Docs**: `http://127.0.0.1:8000/docs`
 
-### 2. Docker
+### 2. CLI Usage (`docintel`)
+
+```bash
+# Extract & reconcile a single document (PDF, Markdown, CSV, TXT, or image)
+docintel extract data/samples/invoice_id_01.pdf
+
+# Batch-process a directory with duplicate ID detection + JSON/CSV export + summary report
+docintel batch data/samples \
+  --export-json out/batch.json \
+  --export-csv out/batch.csv \
+  --summary out/reconciliation_summary.json
+
+# Launch the FastAPI server & HITL Review Studio
+docintel serve --port 8000
+```
+
+### 3. Docker
 
 ```bash
 docker compose up --build

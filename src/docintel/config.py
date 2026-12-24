@@ -47,6 +47,8 @@ class Settings(BaseModel):
     openai_api_key: str | None = Field(default=None)
     openai_base_url: str = Field(default="https://api.openai.com/v1")
     review_confidence_threshold: float = Field(default=0.80, ge=0.0, le=1.0)
+    reconciliation_tolerance: float | None = Field(default=None, ge=0.0)
+    detect_duplicates: bool = Field(default=True)
     db_path: Path = Field(default=Path("data/docintel_review.db"))
     upload_dir: Path = Field(default=Path("data/uploads"))
     samples_dir: Path = Field(default=Path("data/samples"))
@@ -68,6 +70,8 @@ class Settings(BaseModel):
             provider = "local"
 
         threshold_raw = _env_value("DOCINTEL_REVIEW_CONFIDENCE_THRESHOLD", dotenv_values, "0.80")
+        tolerance_raw = _env_value("DOCINTEL_RECONCILIATION_TOLERANCE", dotenv_values)
+        detect_dups_raw = (_env_value("DOCINTEL_DETECT_DUPLICATES", dotenv_values, "true") or "true").lower()
         timeout_raw = _env_value("DOCINTEL_HTTP_TIMEOUT_SECONDS", dotenv_values, "45.0")
         port_raw = _env_value("DOCINTEL_PORT", dotenv_values, "8000")
         max_upload_mb_raw = _env_value("DOCINTEL_MAX_UPLOAD_MB", dotenv_values, "20")
@@ -89,6 +93,8 @@ class Settings(BaseModel):
                 or "https://api.openai.com/v1"
             ).rstrip("/"),
             review_confidence_threshold=float(threshold_raw or "0.80"),
+            reconciliation_tolerance=float(tolerance_raw) if tolerance_raw not in (None, "") else None,
+            detect_duplicates=detect_dups_raw not in {"0", "false", "no", "off"},
             db_path=Path(
                 _env_value("DOCINTEL_DB_PATH", dotenv_values, "data/docintel_review.db")
                 or "data/docintel_review.db"

@@ -1,9 +1,13 @@
 """DocIntel Extract: Multimodal Document Intelligence Pipeline."""
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 from docintel.config import Settings, get_settings
+from docintel.pipeline import DocumentIntelligencePipeline, summarize_batch
 from docintel.schemas import (
+    AdReportData,
+    BatchExtractResponse,
+    DiscrepancyFlag,
     DocType,
     ExtractionResult,
     FieldConfidence,
@@ -16,7 +20,11 @@ from docintel.schemas import (
 
 __all__ = [
     "__version__",
+    "AdReportData",
+    "BatchExtractResponse",
+    "DiscrepancyFlag",
     "DocType",
+    "DocumentIntelligencePipeline",
     "ExtractionResult",
     "FieldConfidence",
     "InvoiceData",
@@ -26,4 +34,5 @@ __all__ = [
     "ReceiptData",
     "Settings",
     "get_settings",
+    "summarize_batch",
 ]
